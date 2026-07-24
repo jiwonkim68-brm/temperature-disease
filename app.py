@@ -252,7 +252,97 @@ fig.update_layout(
 )
 st.plotly_chart(fig, use_container_width=True)
 
-st.subheader("2. 기온과 입원환자수의 상관관계")
+# =========================================================
+# 2. 월별 전국 17개 시·도 기온 지도
+# =========================================================
+st.subheader("2. 월별 전국 17개 시·도 기온 지도")
+
+available_months = sorted(
+    monthly_temp["year_month"]
+    .dropna()
+    .astype(str)
+    .unique()
+)
+
+selected_map_month = st.selectbox(
+    "지도에서 확인할 월을 선택하세요",
+    options=available_months,
+    index=len(available_months) - 1,
+)
+
+selected_temperature = monthly_temp[
+    monthly_temp["year_month"].astype(str).eq(selected_map_month)
+].copy()
+
+coordinates = pd.DataFrame(
+    [
+        {
+            "region": region,
+            "latitude": latitude,
+            "longitude": longitude,
+        }
+        for region, (latitude, longitude) in REGIONS.items()
+    ]
+)
+
+selected_temperature = selected_temperature.merge(
+    coordinates,
+    on="region",
+    how="left",
+    validate="one_to_one",
+)
+
+selected_temperature["marker_size"] = (
+    selected_temperature["mean_temp_c"]
+    - selected_temperature["mean_temp_c"].min()
+    + 1
+)
+
+map_figure = px.scatter_map(
+    selected_temperature,
+    lat="latitude",
+    lon="longitude",
+    color="mean_temp_c",
+    size="marker_size",
+    size_max=28,
+    hover_name="region",
+    hover_data={
+        "mean_temp_c": ":.1f",
+        "mean_max_temp_c": ":.1f",
+        "mean_min_temp_c": ":.1f",
+        "marker_size": False,
+        "latitude": False,
+        "longitude": False,
+    },
+    zoom=5.4,
+    center={"lat": 36.2, "lon": 127.8},
+    height=620,
+    labels={
+        "mean_temp_c": "월평균기온(℃)",
+        "mean_max_temp_c": "일최고기온 월평균(℃)",
+        "mean_min_temp_c": "일최저기온 월평균(℃)",
+    },
+)
+
+map_figure.update_layout(
+    map_style="open-street-map",
+    margin={"r": 0, "t": 45, "l": 0, "b": 0},
+    title=f"{selected_map_month} 전국 17개 대표도시 월평균기온",
+)
+
+st.plotly_chart(map_figure, use_container_width=True)
+
+with st.expander("지도 해석 방법"):
+    st.markdown(
+        """
+- 원의 위치는 각 시·도 대표도시입니다.
+- 원의 색은 월평균기온을 나타냅니다.
+- 원 위에 마우스를 올리면 지역명과 평균·최고·최저기온을 확인할 수 있습니다.
+- 이 지도는 행정구역 전체의 면적평균이 아니라 대표좌표의 기온을 보여줍니다.
+        """
+    )
+
+st.subheader("3. 기온과 입원환자수의 상관관계")
 scatter = px.scatter(
     data,
     x="national_mean_temp_c",
@@ -270,7 +360,7 @@ corr_table = pd.DataFrame([
 ])
 st.dataframe(corr_table.style.format({"계수": "{:.3f}", "p값": "{:.4f}"}), use_container_width=True, hide_index=True)
 
-st.subheader("3. 계절성 분석")
+st.subheader("4. 계절성 분석")
 season_order = ["봄", "여름", "가을", "겨울"]
 season_summary = (
     data.groupby("season", as_index=False)
@@ -306,7 +396,7 @@ with right:
         hide_index=True,
     )
 
-st.subheader("4. 탐색적 회귀분석")
+st.subheader("5. 탐색적 회귀분석")
 # 월 고정효과를 넣으면 계절성과 기온의 공선성이 매우 커질 수 있으므로 두 모형을 나란히 제시합니다.
 reg_data = data[[outcome, "national_mean_temp_c", "temp_change_abs_c", "time_index", "month"]].dropna().copy()
 model1 = smf.ols(f"{outcome} ~ national_mean_temp_c + time_index", data=reg_data).fit(cov_type="HC3")
@@ -346,7 +436,7 @@ with st.expander("회귀분석 해석 시 주의사항"):
         """
     )
 
-st.subheader("5. 분석용 데이터 확인")
+st.subheader("6. 분석용 데이터 확인")
 show_cols = [
     "year_month", "season", "national_mean_temp_c", "temp_change_vs_prev_month_c",
     "I60_inpatient", "I61_inpatient", "I62_inpatient", "I63_inpatient",

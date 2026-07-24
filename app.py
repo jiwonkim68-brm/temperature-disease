@@ -1,0 +1,357 @@
+from __future__ import annotations
+
+from io import StringIO
+from pathlib import Path
+import time
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import requests
+import statsmodels.formula.api as smf
+import streamlit as st
+from scipy.stats import pearsonr, spearmanr
+
+st.set_page_config(
+    page_title="전국 기온과 뇌졸중 입원환자",
+    page_icon="🧠",
+    layout="wide",
+)
+
+START_DATE = "2023-01-01"
+END_DATE = "2025-11-30"
+HIRA_PATH = Path("data/hira_stroke_monthly_2023_01_2025_11.csv")
+API_URL = "https://archive-api.open-meteo.com/v1/archive"
+
+# 17개 시·도의 대표 행정도시 좌표입니다.
+REGIONS = {
+    "서울": (37.5665, 126.9780),
+    "부산": (35.1796, 129.0756),
+    "대구": (35.8714, 128.6014),
+    "인천": (37.4563, 126.7052),
+    "광주": (35.1595, 126.8526),
+    "대전": (36.3504, 127.3845),
+    "울산": (35.5384, 129.3114),
+    "세종": (36.4800, 127.2890),
+    "경기(수원)": (37.2636, 127.0286),
+    "강원(춘천)": (37.8813, 127.7298),
+    "충북(청주)": (36.6424, 127.4890),
+    "충남(홍성)": (36.6012, 126.6608),
+    "전북(전주)": (35.8242, 127.1480),
+    "전남(무안)": (34.9904, 126.4817),
+    "경북(안동)": (36.5684, 128.7294),
+    "경남(창원)": (35.2285, 128.6811),
+    "제주": (33.4996, 126.5312),
+}
+
+OUTCOME_LABELS = {
+    "hemorrhage_inpatient_sum": "뇌출혈 입원환자 합계(I60+I61+I62)",
+    "I60_inpatient": "지주막하출혈 입원환자(I60)",
+    "I61_inpatient": "뇌내출혈 입원환자(I61)",
+    "I62_inpatient": "기타 비외상성 두개내출혈 입원환자(I62)",
+    "I63_inpatient": "뇌경색 입원환자(I63)",
+}
+
+
+def safe_corr(x: pd.Series, y: pd.Series) -> dict[str, float]:
+    valid = pd.concat([x, y], axis=1).dropna()
+    if len(valid) < 3 or valid.iloc[:, 0].nunique() < 2 or valid.iloc[:, 1].nunique() < 2:
+        return {"n": len(valid), "pearson_r": np.nan, "pearson_p": np.nan,
+                "spearman_rho": np.nan, "spearman_p": np.nan}
+    pr, pp = pearsonr(valid.iloc[:, 0], valid.iloc[:, 1])
+    sr, sp = spearmanr(valid.iloc[:, 0], valid.iloc[:, 1])
+    return {"n": len(valid), "pearson_r": pr, "pearson_p": pp,
+            "spearman_rho": sr, "spearman_p": sp}
+
+
+@st.cache_data(show_spinner=False)
+def load_hira() -> pd.DataFrame:
+    if not HIRA_PATH.exists():
+        raise FileNotFoundError(f"HIRA 파일을 찾을 수 없습니다: {HIRA_PATH}")
+    df = pd.read_csv(HIRA_PATH)
+    df["date"] = pd.to_datetime(df["date"])
+    df["year_month"] = df["date"].dt.to_period("M").astype(str)
+    return df
+
+
+def request_region_temperature(region: str, latitude: float, longitude: float) -> pd.DataFrame:
+    params = {
+        "latitude": latitude,
+        "longitude": longitude,
+        "start_date": START_DATE,
+        "end_date": END_DATE,
+        "daily": "temperature_2m_mean,temperature_2m_max,temperature_2m_min",
+        "timezone": "Asia/Seoul",
+        "models": "era5_land",
+    }
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            response = requests.get(API_URL, params=params, timeout=60)
+            response.raise_for_status()
+            payload = response.json()
+            daily = pd.DataFrame(payload["daily"])
+            daily["date"] = pd.to_datetime(daily["time"])
+            daily["region"] = region
+            daily["latitude"] = latitude
+            daily["longitude"] = longitude
+            return daily.rename(columns={
+                "temperature_2m_mean": "mean_temp_c",
+                "temperature_2m_max": "max_temp_c",
+                "temperature_2m_min": "min_temp_c",
+            })[["date", "region", "latitude", "longitude",
+                "mean_temp_c", "max_temp_c", "min_temp_c"]]
+        except Exception as exc:
+            last_error = exc
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"{region} 기온 다운로드 실패: {last_error}")
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def download_korea17_temperature() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    frames = []
+    for region, (lat, lon) in REGIONS.items():
+        frames.append(request_region_temperature(region, lat, lon))
+
+    daily_long = pd.concat(frames, ignore_index=True)
+    daily_long["year_month"] = daily_long["date"].dt.to_period("M").astype(str)
+
+    monthly_long = (
+        daily_long.groupby(["region", "year_month"], as_index=False)
+        .agg(
+            mean_temp_c=("mean_temp_c", "mean"),
+            mean_max_temp_c=("max_temp_c", "mean"),
+            mean_min_temp_c=("min_temp_c", "mean"),
+            days=("date", "nunique"),
+        )
+    )
+
+    national = (
+        monthly_long.groupby("year_month", as_index=False)
+        .agg(
+            national_mean_temp_c=("mean_temp_c", "mean"),
+            national_mean_max_temp_c=("mean_max_temp_c", "mean"),
+            national_mean_min_temp_c=("mean_min_temp_c", "mean"),
+            available_regions=("region", "nunique"),
+        )
+    )
+    national["temp_change_vs_prev_month_c"] = national["national_mean_temp_c"].diff()
+    national["temp_change_abs_c"] = national["temp_change_vs_prev_month_c"].abs()
+
+    wide = monthly_long.pivot(index="year_month", columns="region", values="mean_temp_c").reset_index()
+    return daily_long, monthly_long, national.merge(wide, on="year_month", how="left")
+
+
+def merge_data(hira: pd.DataFrame, national_temp: pd.DataFrame) -> pd.DataFrame:
+    temp_cols = [
+        "national_mean_temp_c", "national_mean_max_temp_c", "national_mean_min_temp_c",
+        "temp_change_vs_prev_month_c", "temp_change_abs_c", "available_regions",
+    ]
+    hira = hira.drop(columns=[c for c in temp_cols if c in hira.columns], errors="ignore")
+    merged = hira.merge(national_temp, on="year_month", how="left", validate="one_to_one")
+    merged["date"] = pd.to_datetime(merged["date"])
+    merged["month_name"] = merged["month"].astype(str) + "월"
+    merged["winter_label"] = np.where(merged["winter"].eq(1), "겨울(12~2월)", "비겨울(3~11월)")
+    return merged.sort_values("date").reset_index(drop=True)
+
+
+def fmt_p(value: float) -> str:
+    if pd.isna(value):
+        return "-"
+    return "<0.001" if value < 0.001 else f"{value:.3f}"
+
+
+st.title("🧠 전국 월평균기온과 뇌졸중 입원환자")
+st.caption("2023년 1월~2025년 11월 · HIRA I60–I63 월별 입원자료와 전국 17개 시·도 대표좌표 기온의 탐색적 분석")
+
+with st.expander("연구자료와 지표 정의", expanded=False):
+    st.markdown(
+        """
+- **질병자료:** HIRA 질병 소분류(3단 상병) 통계의 월별 입원 진료인원
+- **뇌출혈:** I60(지주막하출혈) + I61(뇌내출혈) + I62(기타 비외상성 두개내출혈)의 단순합
+- **뇌경색:** I63
+- **기온자료:** Open-Meteo ERA5-Land, 17개 시·도 대표좌표의 일별 기온을 월별로 집계한 뒤 단순평균
+- **주의:** I60~I62 합계에는 코드 간 동일 환자의 중복이 있을 수 있습니다. 이 분석은 인과관계나 신규 발생률을 증명하지 않는 탐색적 생태학적 분석입니다.
+        """
+    )
+
+try:
+    hira = load_hira()
+except Exception as exc:
+    st.error(str(exc))
+    st.stop()
+
+with st.spinner("전국 17개 시·도 기온자료를 불러오고 있습니다. 최초 실행에는 약 1분이 걸릴 수 있습니다."):
+    try:
+        daily_temp, monthly_temp, national_temp = download_korea17_temperature()
+        data = merge_data(hira, national_temp)
+    except Exception as exc:
+        st.error("기온자료 자동 수집에 실패했습니다.")
+        st.code(str(exc))
+        st.info("잠시 후 새로고침하거나, Streamlit Cloud의 앱 재부팅(Reboot)을 실행해 주세요.")
+        st.stop()
+
+if len(data) != 35 or data["national_mean_temp_c"].isna().any():
+    st.warning("예상한 35개월 자료가 완전하게 병합되지 않았습니다. 다운로드 결과를 확인하세요.")
+
+with st.sidebar:
+    st.header("분석 설정")
+    outcome = st.selectbox(
+        "분석할 입원환자 지표",
+        options=list(OUTCOME_LABELS),
+        format_func=lambda x: OUTCOME_LABELS[x],
+    )
+    show_trend = st.checkbox("시간 추세선 표시", value=True)
+    st.divider()
+    st.download_button(
+        "병합 데이터 CSV 다운로드",
+        data=data.to_csv(index=False).encode("utf-8-sig"),
+        file_name="HIRA_korea17_temperature_merged_2023_01_2025_11.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+    st.download_button(
+        "17개 지역 월별 기온 CSV",
+        data=monthly_temp.to_csv(index=False).encode("utf-8-sig"),
+        file_name="korea17_monthly_temperature_2023_01_2025_11.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+
+selected_label = OUTCOME_LABELS[outcome]
+corr = safe_corr(data["national_mean_temp_c"], data[outcome])
+winter_mean = data.loc[data["winter"].eq(1), outcome].mean()
+nonwinter_mean = data.loc[data["winter"].eq(0), outcome].mean()
+winter_pct = (winter_mean / nonwinter_mean - 1) * 100 if nonwinter_mean else np.nan
+
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("분석 기간", "35개월")
+c2.metric("평균 전국기온", f"{data['national_mean_temp_c'].mean():.1f} ℃")
+c3.metric("Pearson 상관계수", f"{corr['pearson_r']:.3f}", help=f"p={fmt_p(corr['pearson_p'])}")
+c4.metric("겨울 환자수 차이", f"{winter_pct:+.1f}%", help="비겨울 월평균 대비")
+
+st.subheader("1. 월별 기온과 입원환자 추이")
+fig = go.Figure()
+fig.add_trace(go.Scatter(
+    x=data["date"], y=data["national_mean_temp_c"],
+    name="전국 대표 월평균기온(℃)", mode="lines+markers", yaxis="y1",
+))
+fig.add_trace(go.Scatter(
+    x=data["date"], y=data[outcome],
+    name=selected_label, mode="lines+markers", yaxis="y2",
+))
+fig.update_layout(
+    height=500,
+    hovermode="x unified",
+    xaxis_title="진료월",
+    yaxis=dict(title="평균기온(℃)"),
+    yaxis2=dict(title="입원 진료인원", overlaying="y", side="right", showgrid=False),
+    legend=dict(orientation="h", y=1.08),
+    margin=dict(t=60),
+)
+st.plotly_chart(fig, use_container_width=True)
+
+st.subheader("2. 기온과 입원환자수의 상관관계")
+scatter = px.scatter(
+    data,
+    x="national_mean_temp_c",
+    y=outcome,
+    hover_data=["year_month", "season"],
+    trendline="ols" if show_trend else None,
+    labels={"national_mean_temp_c": "전국 대표 월평균기온(℃)", outcome: selected_label},
+)
+scatter.update_layout(height=470)
+st.plotly_chart(scatter, use_container_width=True)
+
+corr_table = pd.DataFrame([
+    {"분석": "Pearson", "계수": corr["pearson_r"], "p값": corr["pearson_p"], "표본월": corr["n"]},
+    {"분석": "Spearman", "계수": corr["spearman_rho"], "p값": corr["spearman_p"], "표본월": corr["n"]},
+])
+st.dataframe(corr_table.style.format({"계수": "{:.3f}", "p값": "{:.4f}"}), use_container_width=True, hide_index=True)
+
+st.subheader("3. 계절성 분석")
+season_order = ["봄", "여름", "가을", "겨울"]
+season_summary = (
+    data.groupby("season", as_index=False)
+    .agg(
+        월수=(outcome, "count"),
+        평균기온=("national_mean_temp_c", "mean"),
+        평균환자수=(outcome, "mean"),
+        표준편차=(outcome, "std"),
+        최소=(outcome, "min"),
+        최대=(outcome, "max"),
+    )
+)
+season_summary["season"] = pd.Categorical(season_summary["season"], categories=season_order, ordered=True)
+season_summary = season_summary.sort_values("season")
+
+left, right = st.columns([1.2, 1])
+with left:
+    season_fig = px.bar(
+        season_summary,
+        x="season", y="평균환자수",
+        error_y="표준편차",
+        labels={"season": "계절", "평균환자수": f"월평균 {selected_label}"},
+    )
+    season_fig.update_layout(height=420)
+    st.plotly_chart(season_fig, use_container_width=True)
+with right:
+    st.dataframe(
+        season_summary.rename(columns={"season": "계절"}).style.format({
+            "평균기온": "{:.1f}", "평균환자수": "{:,.1f}", "표준편차": "{:,.1f}",
+            "최소": "{:,.0f}", "최대": "{:,.0f}",
+        }),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+st.subheader("4. 탐색적 회귀분석")
+# 월 고정효과를 넣으면 계절성과 기온의 공선성이 매우 커질 수 있으므로 두 모형을 나란히 제시합니다.
+reg_data = data[[outcome, "national_mean_temp_c", "temp_change_abs_c", "time_index", "month"]].dropna().copy()
+model1 = smf.ols(f"{outcome} ~ national_mean_temp_c + time_index", data=reg_data).fit(cov_type="HC3")
+model2 = smf.ols(f"{outcome} ~ national_mean_temp_c + temp_change_abs_c + time_index + C(month)", data=reg_data).fit(cov_type="HC3")
+
+rows = []
+for name, model in [("모형 1: 기온+시간추세", model1), ("모형 2: 기온변화+월 고정효과", model2)]:
+    for term in ["national_mean_temp_c", "temp_change_abs_c", "time_index"]:
+        if term in model.params:
+            rows.append({
+                "모형": name,
+                "변수": term,
+                "회귀계수": model.params[term],
+                "표준오차": model.bse[term],
+                "p값": model.pvalues[term],
+                "95% CI 하한": model.conf_int().loc[term, 0],
+                "95% CI 상한": model.conf_int().loc[term, 1],
+                "수정 R²": model.rsquared_adj,
+            })
+reg_results = pd.DataFrame(rows)
+st.dataframe(
+    reg_results.style.format({
+        "회귀계수": "{:,.2f}", "표준오차": "{:,.2f}", "p값": "{:.4f}",
+        "95% CI 하한": "{:,.2f}", "95% CI 상한": "{:,.2f}", "수정 R²": "{:.3f}",
+    }),
+    use_container_width=True,
+    hide_index=True,
+)
+
+with st.expander("회귀분석 해석 시 주의사항"):
+    st.markdown(
+        """
+- 회귀계수는 다른 모형 변수들이 일정할 때 기온 1℃ 변화와 월별 입원 진료인원의 평균적 차이를 의미합니다.
+- 관찰기간이 35개월로 짧고 월별 자료이므로 통계적 검정력과 일반화 가능성이 제한됩니다.
+- 월 고정효과와 기온은 계절적으로 강하게 연관되어 공선성이 생길 수 있습니다.
+- 보다 엄밀한 연구에는 지역별 환자자료, 인구분모, 미세먼지·습도·기압, 연휴 및 감염병 유행 등의 보정이 필요합니다.
+        """
+    )
+
+st.subheader("5. 분석용 데이터 확인")
+show_cols = [
+    "year_month", "season", "national_mean_temp_c", "temp_change_vs_prev_month_c",
+    "I60_inpatient", "I61_inpatient", "I62_inpatient", "I63_inpatient",
+    "hemorrhage_inpatient_sum",
+]
+st.dataframe(data[show_cols], use_container_width=True, hide_index=True)
+
+st.caption("자료 출처: 건강보험심사평가원(HIRA) 공개통계 및 Open-Meteo Historical Weather API(ERA5-Land).")

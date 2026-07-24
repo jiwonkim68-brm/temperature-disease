@@ -220,16 +220,150 @@ with st.sidebar:
     )
 
 selected_label = OUTCOME_LABELS[outcome]
-corr = safe_corr(data["national_mean_temp_c"], data[outcome])
-winter_mean = data.loc[data["winter"].eq(1), outcome].mean()
-nonwinter_mean = data.loc[data["winter"].eq(0), outcome].mean()
-winter_pct = (winter_mean / nonwinter_mean - 1) * 100 if nonwinter_mean else np.nan
+# =========================================================
+# 상관분석 및 핵심 지표 계산
+# =========================================================
+
+# 기온과 선택한 입원환자 수가 모두 있는 월만 사용합니다.
+
+corr_data = data[
+    [
+        "national_mean_temp_c",
+        outcome,
+    ]
+].dropna().copy()
+
+# 분석에 사용된 월 수
+analysis_months = len(corr_data)
+
+# 겨울과 비겨울의 평균 환자 수를 계산합니다.
+winter_mean = data.loc[
+    data["winter"].eq(1),
+    outcome,
+].mean()
+
+nonwinter_mean = data.loc[
+    data["winter"].eq(0),
+    outcome,
+].mean()
+
+# 비겨울 대비 겨울 환자 수 차이를 백분율로 계산합니다.
+winter_pct = (
+    (winter_mean / nonwinter_mean - 1) * 100
+    if pd.notna(nonwinter_mean) and nonwinter_mean != 0
+    else np.nan
+)
+
+# 상관분석을 계산합니다.
+if analysis_months >= 3:
+    temperature_values = corr_data[
+        "national_mean_temp_c"
+    ].astype(float)
+
+    patient_values = corr_data[
+        outcome
+    ].astype(float)
+
+    # Pearson 상관분석
+    pearson_r, pearson_p = pearsonr(
+        temperature_values,
+        patient_values,
+    )
+
+    # Spearman 순위상관분석
+    spearman_rho, spearman_p = spearmanr(
+        temperature_values,
+        patient_values,
+    )
+
+    # 단순 선형회귀에서는 R² = Pearson r의 제곱입니다.
+    r_squared = pearson_r ** 2
+
+else:
+    pearson_r = np.nan
+    pearson_p = np.nan
+    spearman_rho = np.nan
+    spearman_p = np.nan
+    r_squared = np.nan
+
+
+def show_p_value(p_value):
+    """p-value를 화면에 보기 쉽게 표시합니다."""
+    if pd.isna(p_value):
+        return "계산 불가"
+
+    if p_value < 0.001:
+        return "<0.001"
+
+    return f"{p_value:.3f}"
+
+
+# =========================================================
+# 첫 번째 줄: 연구 개요 지표
+# =========================================================
 
 c1, c2, c3, c4 = st.columns(4)
-c1.metric("분석 기간", "35개월")
-c2.metric("평균 전국기온", f"{data['national_mean_temp_c'].mean():.1f} ℃")
-c3.metric("Pearson 상관계수", f"{corr['pearson_r']:.3f}", help=f"p={fmt_p(corr['pearson_p'])}")
-c4.metric("겨울 환자수 차이", f"{winter_pct:+.1f}%", help="비겨울 월평균 대비")
+
+c1.metric(
+    "분석 기간",
+    f"{analysis_months}개월",
+)
+
+c2.metric(
+    "평균 전국기온",
+    f'{data["national_mean_temp_c"].mean():.1f}℃',
+)
+
+c3.metric(
+    "Pearson 상관계수",
+    f"{pearson_r:.3f}",
+    help=f"Pearson p-value = {show_p_value(pearson_p)}",
+)
+
+c4.metric(
+    "겨울 환자수 차이",
+    f"{winter_pct:+.1f}%" if pd.notna(winter_pct) else "계산 불가",
+    help="비겨울 평균 환자 수 대비 겨울 평균 환자 수의 차이",
+)
+
+
+# =========================================================
+# 두 번째 줄: 논문형 상관분석 지표
+# =========================================================
+
+st.markdown("#### 상관분석 핵심 결과")
+
+r1, r2, r3, r4 = st.columns(4)
+
+r1.metric(
+    "Pearson r",
+    f"{pearson_r:.3f}",
+    help="두 변수 사이의 선형관계를 나타냅니다.",
+)
+
+r2.metric(
+    "Pearson p-value",
+    show_p_value(pearson_p),
+    help="일반적으로 p<0.05이면 통계적으로 유의하다고 판단합니다.",
+)
+
+r3.metric(
+    "Spearman ρ",
+    f"{spearman_rho:.3f}",
+    help="자료의 순위를 이용해 단조 관계를 평가합니다.",
+)
+
+r4.metric(
+    "단순회귀 R²",
+    f"{r_squared:.3f}",
+    help="기온이 환자 수 변동을 설명하는 비율입니다.",
+)
+
+# Spearman p-value를 별도로 알려줍니다.
+st.caption(
+    f"Spearman p-value: {show_p_value(spearman_p)} · "
+    f"분석 자료: {analysis_months}개월"
+)
 
 st.subheader("1. 월별 기온과 입원환자 추이")
 fig = go.Figure()
@@ -354,11 +488,10 @@ scatter = px.scatter(
 scatter.update_layout(height=470)
 st.plotly_chart(scatter, use_container_width=True)
 
-corr_table = pd.DataFrame([
-    {"분석": "Pearson", "계수": corr["pearson_r"], "p값": corr["pearson_p"], "표본월": corr["n"]},
-    {"분석": "Spearman", "계수": corr["spearman_rho"], "p값": corr["spearman_p"], "표본월": corr["n"]},
-])
-st.dataframe(corr_table.style.format({"계수": "{:.3f}", "p값": "{:.4f}"}), use_container_width=True, hide_index=True)
+st.plotly_chart(
+    scatter,
+    use_container_width=True,
+)
 
 st.subheader("4. 계절성 분석")
 season_order = ["봄", "여름", "가을", "겨울"]

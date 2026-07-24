@@ -112,7 +112,7 @@ region_text = region_text.split()[0]
 # =========================================================
 
 DATA_FILE = Path(
-    "data/emergency_centers_by_region.csv"
+     "data/보건복지부_응급의료기관 수_시도별_20241231.csv"
 )
 
 

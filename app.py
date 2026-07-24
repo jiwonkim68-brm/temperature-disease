@@ -486,11 +486,11 @@ scatter = px.scatter(
     labels={"national_mean_temp_c": "전국 대표 월평균기온(℃)", outcome: selected_label},
 )
 scatter.update_layout(height=470)
-st.plotly_chart(scatter, use_container_width=True)
 
 st.plotly_chart(
     scatter,
     use_container_width=True,
+    key=f"scatter_chart_{outcome}",
 )
 
 st.subheader("4. 계절성 분석")

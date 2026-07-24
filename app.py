@@ -519,6 +519,107 @@ with left:
     )
     season_fig.update_layout(height=420)
     st.plotly_chart(season_fig, use_container_width=True)
+
+# =========================================================
+# 전체 평균 대비 계절별 환자 수 증감률
+# =========================================================
+
+# 계절 순서를 고정합니다.
+season_order = ["봄", "여름", "가을", "겨울"]
+
+# 선택된 질환의 전체 월평균 환자 수를 계산합니다.
+overall_patient_mean = data[outcome].mean()
+
+# 계절별 평균 환자 수를 계산합니다.
+season_difference = (
+    data.groupby("season", as_index=False)
+    .agg(
+        평균환자수=(outcome, "mean"),
+        표준편차=(outcome, "std"),
+        월수=(outcome, "count"),
+    )
+)
+
+season_difference["season"] = pd.Categorical(
+    season_difference["season"],
+    categories=season_order,
+    ordered=True,
+)
+
+season_difference = season_difference.sort_values("season")
+
+# 전체 평균과 비교한 증감률을 계산합니다.
+season_difference["전체평균대비증감률"] = (
+    (
+        season_difference["평균환자수"]
+        / overall_patient_mean
+        - 1
+    )
+    * 100
+)
+
+st.markdown("#### 전체 월평균 대비 계절별 입원환자 증감률")
+
+season_percent_fig = px.bar(
+    season_difference,
+    x="season",
+    y="전체평균대비증감률",
+    text="전체평균대비증감률",
+    labels={
+        "season": "계절",
+        "전체평균대비증감률": "전체 평균 대비 증감률(%)",
+    },
+    title=f"전체 평균 대비 계절별 {selected_label} 증감률",
+    category_orders={
+        "season": season_order,
+    },
+    height=430,
+)
+
+season_percent_fig.update_traces(
+    texttemplate="%{text:+.1f}%",
+    textposition="outside",
+    hovertemplate=(
+        "계절: %{x}<br>"
+        "전체 평균 대비: %{y:+.2f}%"
+        "<extra></extra>"
+    ),
+)
+
+season_percent_fig.add_hline(
+    y=0,
+    line_dash="dash",
+    annotation_text="전체 월평균",
+    annotation_position="top left",
+)
+
+season_percent_fig.update_layout(
+    yaxis_title="전체 월평균 대비 증감률(%)",
+    xaxis_title="계절",
+    margin={
+        "l": 20,
+        "r": 20,
+        "t": 70,
+        "b": 20,
+    },
+)
+
+st.plotly_chart(
+    season_percent_fig,
+    use_container_width=True,
+    key=f"season_percent_chart_{outcome}",
+)
+
+with st.expander("계절별 증감률 그래프 해석 방법"):
+    st.markdown(
+        """
+- **0% 선**은 전체 35개월의 평균 입원환자 수입니다.
+- 막대가 0%보다 높으면 전체 평균보다 환자가 많은 계절입니다.
+- 막대가 0%보다 낮으면 전체 평균보다 환자가 적은 계절입니다.
+- 이 그래프는 차이를 보기 쉽게 백분율로 표현한 것이며, 실제 환자 수 자체가 크게 차이 난다는 의미는 아닙니다.
+- 계절별 차이가 통계적으로 유의한지는 별도의 검정이 필요합니다.
+        """
+    )
 with right:
     st.dataframe(
         season_summary.rename(columns={"season": "계절"}).style.format({

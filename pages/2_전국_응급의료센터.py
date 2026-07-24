@@ -76,6 +76,9 @@ def normalize_region_name(region_name):
 
     region_text = str(region_name).strip()
 
+# "서울 Seoul" → "서울"
+region_text = region_text.split()[0]
+
     region_mapping = {
         "서울특별시": "서울",
         "부산광역시": "부산",
